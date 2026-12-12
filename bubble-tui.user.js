@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Bubble TUI Player
-// @version      0.4.0
+// @version      0.5.1
 // @description  Терминальный плеер на bubble-web.net
 // @match        https://bubble-web.net/*
 // @match        https://*.bubble-web.net/*
@@ -77,7 +77,7 @@
     input{cursor:text;width:100%;border-bottom:1px dashed color-mix(in srgb,var(--fg) 55%,transparent);outline:none}
     .name{text-align:center;width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
     .row{display:flex;gap:2ch}
-    .seek{white-space:pre;cursor:pointer}
+    .seek{white-space:pre;cursor:pointer;padding:6px 0;user-select:none;touch-action:none}
     .list{overflow-y:auto;flex:1}
     .item{display:flex;gap:1ch;white-space:pre}
     .item .title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;text-align:left}
@@ -109,9 +109,52 @@
       return wrap;
     };
     ui.percent = el('span');
+    const file = el('input'); Object.assign(file, { type: 'file', accept: 'video/*' }); file.hidden = true;
+    file.onchange = () => { pickVideo(file.files[0]); file.value = ''; };
+    const rofl = el('button', '', '[видео в символы]', () => file.click());
+    rofl.title = 'Выбрать видеофайл. g или e вернут диск или столбики';
     return box('settings', field('bg', 'color', 'фон'), field('fg', 'color', 'символы'),
       field('alpha', 'range', 'непрозрачность', { min: 0, max: 100, step: 5 }), ui.percent,
-      el('button', '', 'сброс', () => { theme = { ...DEFAULTS }; store.set(THEME, theme); paint(); }));
+      el('button', '', 'сброс', () => { theme = { ...DEFAULTS }; store.set(THEME, theme); paint(); }), rofl, file);
+  }
+
+  // --- рофл-режим: свой видеофайл символами. Файл никуда не отправляется ---
+  let video = null, videoError = '';
+  const canvas = document.createElement('canvas');
+  canvas.width = 40; canvas.height = 15;
+  function pickVideo(file) {
+    if (!file) return;
+    if (video) { video.pause(); URL.revokeObjectURL(video.src); }
+    const v = video = document.createElement('video');
+    videoError = ''; v.muted = true; v.loop = true; v.playsInline = true;
+    v.onerror = () => { if (v === video) videoError = 'это видео не открылось'; };
+    v.src = URL.createObjectURL(file);
+    art = 'video';
+  }
+  function drawVideo(playing) {
+    const message = t => put(ui.art, '\n\n\n\n' + t);
+    if (videoError) return message('       ' + videoError);
+    if (!video || video.readyState < 2) return message('          открываю видео...');
+    // видео идёт за треком: пауза, перемотка и скорость
+    const time = audio?.currentSrc ? audio.currentTime : +timeline()?.value || 0;
+    const target = time % video.duration || 0;
+    video.playbackRate = audio?.playbackRate || 1;
+    if (!video.seeking && Math.abs(video.currentTime - target) > 0.3) video.currentTime = target;
+    if (playing && video.paused) video.play().catch(() => {});
+    if (!playing && !video.paused) video.pause();
+    const g = canvas.getContext('2d', { willReadFrequently: true });
+    g.fillStyle = '#000'; g.fillRect(0, 0, 40, 15);
+    // знакоместо вытянуто по высоте (примерно 8.4x14 px), сохраняем пропорции кадра
+    const k = Math.min(40 * 8.4 / video.videoWidth, 15 * 14 / video.videoHeight);
+    const w = video.videoWidth * k / 8.4, h = video.videoHeight * k / 14;
+    g.drawImage(video, (40 - w) / 2, (15 - h) / 2, w, h);
+    const d = g.getImageData(0, 0, 40, 15).data, ramp = ' .:-=+*%#@';
+    let out = '';
+    for (let i = 0; i < d.length; i += 4) {
+      out += ramp[Math.round((d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11) / 255 * (ramp.length - 1))];
+      if ((i / 4) % 40 === 39) out += '\n';
+    }
+    put(ui.art, out);
   }
 
   const el = (tag, cls = '', text = '', onclick) => {
@@ -144,11 +187,16 @@
     root.append(head, settings(), box('main', left, box('right', u.search, u.list)),
       box('foot', el('span', '', 'space пауза  <> 10с  n/p трек  l список')));
 
-    u.seek.onclick = e => {
-      const t = timeline(); if (!t || !u.bar) return;
+    u.now = el('span'); u.bar = el('span'); u.len = el('span');
+    u.seek.append(u.now, ' ', u.bar, ' ', u.len);
+    const seekTo = e => {
+      const t = timeline(); if (!t) return;
       const r = u.bar.getBoundingClientRect();
       setRange(t, Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * +t.max);
+      tick();
     };
+    u.seek.onpointerdown = e => { if (e.button) return; e.preventDefault(); host.focus(); u.seek.setPointerCapture(e.pointerId); seekTo(e); };
+    u.seek.onpointermove = e => { if (u.seek.hasPointerCapture(e.pointerId)) seekTo(e); };
     const keys = { Space: 'toggle', Comma: 'back', ArrowLeft: 'back', Period: 'fwd', ArrowRight: 'fwd', KeyN: 'next', KeyP: 'prev',
       Minus: 'down', Equal: 'up', KeyG: 'disc', KeyE: 'bars', KeyL: 'list', KeyS: 'shuffle', KeyR: 'repeat', Slash: 'search', KeyQ: 'close' };
     host.addEventListener('keydown', e => {          // по e.code работает и в русской раскладке
@@ -275,6 +323,8 @@
   }
 
   function drawArt(playing) {
+    if (art !== 'video' && video) video.pause();
+    if (art === 'video') return drawVideo(playing);
     if (art === 'bars') return drawBars(playing);
     if (playing) frame++;
     let out = '';                                  // вращающаяся пластинка
@@ -312,8 +362,7 @@
     put(ui.lib, (controls('.music-player__library')?.getAttribute('aria-label') || '').startsWith('Убрать') ? '-lib' : '+lib');
     put(ui.vol, `<)) ${Math.round((volume()?.value || 0) * 100)}%`);
     const t = timeline(), now = +t?.value || 0, len = +t?.max || 0, pos = len ? Math.round(now / len * 25) : 0;
-    ui.bar = el('span', '', '='.repeat(pos) + 'o' + '-'.repeat(25 - pos));
-    ui.seek.replaceChildren(fmt(now) + ' ', ui.bar, ' ' + fmt(len));
+    put(ui.now, fmt(now)); put(ui.bar, '='.repeat(pos) + 'o' + '-'.repeat(25 - pos)); put(ui.len, fmt(len));
     put(ui.err, $('.music-player__error', s)?.textContent || '');
     renderList();
     drawArt(playing);
